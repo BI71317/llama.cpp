@@ -46,6 +46,8 @@ ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan-buffers.cpp
                          ggml-vulkan-comm.cpp
                          ggml-vulkan-debug.cpp
+                         ggml-vulkan-pipeline-cache.h
+                         ggml-vulkan-pipeline-cache.cpp
                         )
 
 # hide symbols, so dlclosed duplicate copies cannot interpose them
@@ -168,6 +170,15 @@ add_custom_command(
     COMMENT "Embed Vulkan shader sources"
     VERBATIM)
 
+set(digest "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-shader-digest.h")
+add_custom_command(
+    OUTPUT ${digest}
+    COMMAND ${CMAKE_COMMAND} -DSOURCES=${sources} -DWRAPPER=${CMAKE_CURRENT_SOURCE_DIR}/ggml-vulkan-shaderc.cpp
+        -DSHADERC=$<TARGET_FILE:ggml-vulkan::shaderc> -DOUTPUT=${digest} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader-digest.cmake
+    DEPENDS ${sources} ggml-vulkan-shaderc.cpp $<TARGET_FILE:ggml-vulkan::shaderc> ${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader-digest.cmake
+    COMMENT "Hash Vulkan shader sources and Shaderc"
+    VERBATIM)
+
 # Compile a test shader that requires every extension used by the Vulkan shaders.
 # Shader edits trigger a rescan. The probe source changes only when the extension list changes.
 if (CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
@@ -200,9 +211,9 @@ else()
     add_dependencies(ggml-vulkan ggml-vulkan-check-shaderc)
 endif()
 
-target_sources(ggml-vulkan PRIVATE ${_ggml_vk_header} ${variants})
+target_sources(ggml-vulkan PRIVATE ${_ggml_vk_header} ${variants} ${digest})
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-source_group("Generated Vulkan shaders" FILES ${_ggml_vk_header} ${variants} ${sources})
+source_group("Generated Vulkan shaders" FILES ${_ggml_vk_header} ${variants} ${sources} ${digest})
 
 if (GGML_VULKAN_SHADERC_SHARED)
     # A shared library exports only ggml_vk_compile_shader_variant, so the Shaderc, glslang and SPIRV-Tools symbols cannot clash with other copies in a static link.

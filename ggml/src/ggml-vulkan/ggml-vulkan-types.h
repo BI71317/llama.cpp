@@ -108,6 +108,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-vulkan-shaders.hpp"
+#include "ggml-vulkan-pipeline-cache.h"
 
 #if !defined(VK_KHR_shader_bfloat16)
 
@@ -950,6 +951,7 @@ struct vk_device_struct {
     bool workgroup_memory_explicit_layout_16bit {};
 
     bool pipeline_executable_properties_support {};
+    bool pipeline_creation_feedback {};
 
     bool device_fault {};
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
@@ -1234,6 +1236,7 @@ struct vk_device_struct {
 
     bool disable_fusion;
     bool spirv_opt;
+    vk_pipeline_cache_state pipeline_cache;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;

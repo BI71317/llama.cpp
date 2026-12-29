@@ -888,11 +888,45 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     }
 #endif
 
+    // Everything createComputePipeline gets besides the SPIR-V, for the pipeline cache key.
+    std::string cache_options = entrypoint +
+        " flags=" + std::to_string(static_cast<VkPipelineCreateFlags>(compute_pipeline_create_info.flags)) +
+        " stage_flags=" + std::to_string(static_cast<VkPipelineShaderStageCreateFlags>(pipeline_shader_stage_create_flags)) +
+        " subgroup_size=" + std::to_string(pipeline_shader_create_info.pNext ? required_subgroup_size : 0) +
+        " robustness=" + std::to_string(device->pipeline_robustness && disable_robustness);
+#if defined(VK_EXT_shader_64bit_indexing)
+    cache_options += " flags2=" + std::to_string(static_cast<VkPipelineCreateFlags2>(pipelineFlags2CreateInfo.flags));
+#endif
+    cache_options += " spec=";
+    for (uint32_t c : specialization_constants) {
+        cache_options += std::to_string(c) + ",";
+    }
+
+    bool cache_hit = false;
+    vk::PipelineCache cache = vk_pipeline_cache_try_load(device->pipeline_cache, device->device, shader_module_create_info.pCode,
+                                                         shader_module_create_info.codeSize, cache_options, cache_hit);
+
+    vk::PipelineCreationFeedback feedback;
+    vk::PipelineCreationFeedbackCreateInfo feedback_info(&feedback);
+    if (cache && device->pipeline_creation_feedback) {
+        feedback_info.setPNext(compute_pipeline_create_info.pNext);
+        compute_pipeline_create_info.setPNext(&feedback_info);
+    }
+
     try {
-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+        pipeline->pipeline = device->device.createComputePipeline(cache, compute_pipeline_create_info).value;
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
         throw;
+    }
+
+    if (cache) {
+        vk_pipeline_cache_debug_feedback(pipeline->name, feedback);
+        if (!cache_hit) {
+            vk_pipeline_cache_try_save(device->pipeline_cache, device->device, cache, shader_module_create_info.pCode,
+                                       shader_module_create_info.codeSize, cache_options);
+        }
+        device->device.destroyPipelineCache(cache);
     }
 
     if (vk_instance.debug_utils_support) {
@@ -2359,8 +2393,12 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
-vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
+vk_compiled_shader ggml_vk_compile_variant(const vk_device & device, size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     vk_compiled_shader result;
+    const std::string recipe(data, size);
+    if (vk_pipeline_cache_try_load_spirv(device->pipeline_cache, recipe, optimize, epilogue, n_slots, result.spirv)) {
+        return result;
+    }
     ggml_vk_compile_shader_variant(size, data, optimize, epilogue.data(), epilogue.size(), n_slots,
         [](void * user, const uint32_t * words, size_t count, const char * error) {
             auto & out = *static_cast<vk_compiled_shader *>(user);
@@ -2370,6 +2408,7 @@ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool 
                 out.spirv.assign(words, words + count);
             }
         }, &result);
+    vk_pipeline_cache_try_save_spirv(device->pipeline_cache, recipe, optimize, epilogue, n_slots, result.spirv);
     return result;
 }
 
@@ -2383,7 +2422,7 @@ std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const c
 }
 
 // Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
-static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize) {
+static const vk_compiled_shader & ggml_vk_cached_shader(const vk_device & device, size_t size, const char * data, bool optimize) {
     struct entry {
         std::once_flag once;
         vk_compiled_shader shader;
@@ -2395,7 +2434,7 @@ static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char 
         std::lock_guard<std::mutex> guard(mutex);
         e = &cache[std::string(data, size) + (optimize ? '1' : '0')];
     }
-    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data, optimize); });
+    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(device, size, data, optimize); });
     return e->shader;
 }
 
@@ -5550,7 +5589,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (has_claimed_task) {
         auto & task = claimed_task;
         const std::string recipe = ggml_vk_shader_recipe(device, task.shader_size, task.shader_data);
-        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
+        const auto & shader = ggml_vk_cached_shader(device, recipe.size(), recipe.data(), device->spirv_opt);
         if (shader.spirv.empty()) {
             GGML_ABORT("ggml_vulkan: %s", shader.error.c_str());
         }
@@ -5716,6 +5755,8 @@ vk_device ggml_vk_get_device(size_t idx) {
                 dot2_f16_support = true;
             } else if (strcmp("VK_KHR_pipeline_executable_properties", properties.extensionName) == 0) {
                 pipeline_executable_properties_support = true;
+            } else if (strcmp("VK_EXT_pipeline_creation_feedback", properties.extensionName) == 0) {
+                device->pipeline_creation_feedback = true;
 #if defined(VK_KHR_workgroup_memory_explicit_layout)
             } else if (strcmp("VK_KHR_workgroup_memory_explicit_layout", properties.extensionName) == 0) {
                 workgroup_memory_explicit_layout_support = true;
@@ -5805,6 +5846,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         // GGML_VK_SPIRV_OPT=0 or 1 overrides the default.
         const char * spirv_opt_env = getenv("GGML_VK_SPIRV_OPT");
         device->spirv_opt = spirv_opt_env ? atoi(spirv_opt_env) != 0 : device->driver_id != vk::DriverId::eNvidiaProprietary;
+
+        device->pipeline_cache = vk_pipeline_cache_init(device->properties);
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
@@ -6106,6 +6149,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             last_struct->pNext = (VkBaseOutStructure *)&pep_features;
             last_struct = (VkBaseOutStructure *)&pep_features;
             device_extensions.push_back("VK_KHR_pipeline_executable_properties");
+        }
+
+        if (device->pipeline_creation_feedback) {
+            device_extensions.push_back("VK_EXT_pipeline_creation_feedback");
         }
 
 #if defined(VK_KHR_workgroup_memory_explicit_layout)
